@@ -339,6 +339,136 @@ def cached_soup(href: str) -> bs4.element.Tag:
     )
   return content
 
+ROMAN_TO_INT = {
+  "I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6,
+  "VII": 7, "VIII": 8, "IX": 9, "X": 10, "XI": 11, "XII": 12,
+}
+
+_MV_ROMAN_PAT = r"X|IX|VIII|VII|VI|V|IV|III|II|I"
+_KD_ROMAN_PAT = r"XII|XI|IX|X|VIII|VII|VI|IV|V|III|II|I"
+
+_MV_HREF_RE = re.compile(
+  rf"^(?:https?://www\.dhammatalks\.org)?/vinaya/Mv/Mv({_MV_ROMAN_PAT})\.html(?:#(.*))?$"
+)
+_PTS_FRAG_RE = re.compile(r"^pts(\d+)(?:_(\d+))?$")
+_MV_TEXT_REF_RE = re.compile(
+  rf"(?:Mv\.?\s*)?(?:{_MV_ROMAN_PAT})(?:\.\s*(\d+)(?:\.(\d+))?)?"
+)
+
+# Matches existing markdown links / autolinks (to skip) OR unlinked Khandhaka citations.
+_UNLINKED_KD_RE = re.compile(
+  r"(?P<existing>\[[^\]]*\]\([^)]*\)|<https?://[^>]+>)"
+  rf"|(?P<abbr>\b(?P<abbr_book>Mv|Cv)\.?\s*(?P<abbr_rom>{_KD_ROMAN_PAT})"
+  r"(?:\.\s*(?P<abbr_s1>\d+)(?:\.(?P<abbr_s2>\d+))?(?:[\-\u2013]\d+(?:\.\d+)?)?)?\b)"
+  r"|(?P<full_paren>\b(?P<fp_book>Mahāvagga|Cullavagga)\s*\((?P<fp_inner>[^)\[\]]+)\))"
+  rf"|(?P<full_bare>\b(?P<fb_book>Mahāvagga|Cullavagga)\s+(?P<fb_rom>{_KD_ROMAN_PAT})"
+  r"(?:\.\s*(?P<fb_s1>\d+)(?:\.(?P<fb_s2>\d+))?(?:[\-\u2013]\d+(?:\.\d+)?)?)?\b)"
+)
+
+_PAREN_ITEM_RE = re.compile(
+  rf"(?:(?P<rom>{_KD_ROMAN_PAT})\.\s*)?(?P<s1>\d+)(?:\.(?P<s2>\d+))?(?:[\-\u2013]\d+(?:\.\d+)?)?"
+)
+
+
+def resolve_kd_path(kd: int, s1: int | None = None, s2: int | None = None) -> Path | None:
+  """Resolve a Khandhaka PTS citation (kd 1-22, optional section/subsection) via scidmap.json."""
+  if s1 is None:
+    return SCUID_SEGMENT_PATHS.get(f"pli-tv-kd{kd}")
+  if s2 is not None:
+    if path := SCUID_SEGMENT_PATHS.get(f"pts-cs-kd{kd}:{s1}.{s2}"):
+      return path
+  return SCUID_SEGMENT_PATHS.get(f"pts-cs-kd{kd}:{s1}")
+
+
+def get_kd_link_from_href(href: str, link_text: str) -> Path | None:
+  """Resolve a dhammatalks.org Mahavagga href (e.g. /vinaya/Mv/MvI.html#pts25_6) to a local Kd note."""
+  m = _MV_HREF_RE.match(href)
+  if not m:
+    return None
+  kd = ROMAN_TO_INT[m.group(1)]
+  frag = m.group(2)
+  s1 = s2 = None
+  if frag:
+    if fm := _PTS_FRAG_RE.match(frag):
+      s1 = int(fm.group(1))
+      s2 = int(fm.group(2)) if fm.group(2) else None
+    elif (tm := _MV_TEXT_REF_RE.search(link_text)) and tm.group(1):
+      s1 = int(tm.group(1))
+      s2 = int(tm.group(2)) if tm.group(2) else None
+  return resolve_kd_path(kd, s1, s2)
+
+
+def _book_and_roman_to_kd(book: str, roman: str) -> int | None:
+  num = ROMAN_TO_INT.get(roman)
+  if num is None:
+    return None
+  if book in ("Mv", "Mahāvagga"):
+    return num if num <= 10 else None
+  if book in ("Cv", "Cullavagga"):
+    return num + 10
+  return None
+
+
+def link_unlinked_kd_references(md: str, relative_to: Path) -> str:
+  """Turn unlinked Khandhaka citations (Cv.*, Mv.*, Mahāvagga/Cullavagga ...) into internal Obsidian links."""
+  def replacer(m: re.Match) -> str:
+    if m.group("existing"):
+      return m.group(0)
+
+    if m.group("abbr"):
+      kd = _book_and_roman_to_kd(m.group("abbr_book"), m.group("abbr_rom"))
+      if kd is None:
+        return m.group(0)
+      s1 = int(m.group("abbr_s1")) if m.group("abbr_s1") else None
+      s2 = int(m.group("abbr_s2")) if m.group("abbr_s2") else None
+      path = resolve_kd_path(kd, s1, s2)
+      if path is None:
+        return m.group(0)
+      return f"[{m.group(0)}{abs_path_to_obsidian_link_text(path, relative_to)}"
+
+    if m.group("full_paren"):
+      book = m.group("fp_book")
+      inner = m.group("fp_inner")
+      # Require the parenthetical to start with a Roman numeral chapter reference.
+      if not re.match(rf"^\s*(?:{_KD_ROMAN_PAT})\.", inner):
+        return m.group(0)
+      last_rom: str | None = None
+
+      def item_replacer(im: re.Match) -> str:
+        nonlocal last_rom
+        rom = im.group("rom") or last_rom
+        if rom is None:
+          return im.group(0)
+        last_rom = rom
+        kd = _book_and_roman_to_kd(book, rom)
+        if kd is None:
+          return im.group(0)
+        s1 = int(im.group("s1"))
+        s2 = int(im.group("s2")) if im.group("s2") else None
+        path = resolve_kd_path(kd, s1, s2)
+        if path is None:
+          return im.group(0)
+        return f"[{im.group(0)}{abs_path_to_obsidian_link_text(path, relative_to)}"
+
+      linked_inner = _PAREN_ITEM_RE.sub(item_replacer, inner)
+      return m.group(0).replace(f"({inner})", f"({linked_inner})", 1)
+
+    if m.group("full_bare"):
+      kd = _book_and_roman_to_kd(m.group("fb_book"), m.group("fb_rom"))
+      if kd is None:
+        return m.group(0)
+      s1 = int(m.group("fb_s1")) if m.group("fb_s1") else None
+      s2 = int(m.group("fb_s2")) if m.group("fb_s2") else None
+      path = resolve_kd_path(kd, s1, s2)
+      if path is None:
+        return m.group(0)
+      return f"[{m.group(0)}{abs_path_to_obsidian_link_text(path, relative_to)}"
+
+    return m.group(0)
+
+  return _UNLINKED_KD_RE.sub(replacer, md)
+
+
 @cache
 def cooked_soup(href: str) -> bs4.element.Tag:
   soup = cached_soup(href)
@@ -348,6 +478,9 @@ def cooked_soup(href: str) -> bs4.element.Tag:
       ahref = href + ahref
     if ahref in internal_link_map:
       linkelem['href'] = internal_link_map[ahref]
+    elif (kd_path := get_kd_link_from_href(ahref, linkelem.get_text())):
+      linkelem['href'] = str(kd_path)
+      linkelem.attrs.pop('title', None)
     else:
       linkelem['href'] = bmc_href_to_uri(ahref)
   return soup
@@ -382,13 +515,21 @@ def _lowest_common_ancestor(
 def html_range(soup: bs4.element.Tag, relative_to: Path, startid=None, endid=None) -> str:
   def renderhtml(element: bs4.element.Tag) -> str:
     if not isinstance(element, bs4.NavigableString):
-      for linkelem in element.find_all('a', attrs={'href': True}):
-        if linkelem['href'].startswith(str(ROOT_FOLDER)):
-          linkelem['href'] = os.path.relpath(linkelem['href'], relative_to).replace(' ', '%20')
+      links = element.find_all('a', attrs={'href': True})
+      if element.name == 'a' and element.has_attr('href'):
+        links = [element] + links
+      for linkelem in links:
+        if linkelem['href'].startswith(str(BMC_FOLDER.parent)):
+          linkelem['href'] = (
+            os.path.relpath(linkelem['href'], relative_to)
+            .replace(' ', '%20')
+            .replace('(', '%28')
+            .replace(')', '%29')
+          )
     return str(element)
 
   if not (startid or endid):
-    return str(soup)
+    return renderhtml(soup)
 
   start_elem = soup.find(id=startid) if startid else None
   end_elem   = soup.find(id=endid)   if endid   else None
@@ -493,7 +634,7 @@ def get_rule_link(href: str) -> Path | None:
   return SCUID_SEGMENT_PATHS.get(scref)
 
 def write_dhammatalks_html_to_md_file(html_content: str, plan: tuple[Path, str], next_path: Path | None = None) -> None:
-  md = markdownify(html_content)
+  md = link_unlinked_kd_references(markdownify(html_content), plan[0])
   regarding_link = get_rule_link(plan[1])
   if regarding_link:
     regarding_link = f'About: [{regarding_link.stem}{abs_path_to_obsidian_link_text(regarding_link, plan[0])}'
@@ -559,7 +700,7 @@ if __name__ == "__main__":
   )
   args = arg_parser.parse_args()
   global BMC_FOLDER
-  BMC_FOLDER = args.outputdir
+  BMC_FOLDER = args.outputdir.resolve()
   if BMC_FOLDER.exists():
     print(f"{BMC_FOLDER} already exists. rm -rf {BMC_FOLDER} and try again.")
     exit(1)
