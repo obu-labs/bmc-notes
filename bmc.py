@@ -134,10 +134,17 @@ URL_TITLE_OVERRIDES = {
 }
 
 
+# Known source typos in Ajahn Geoff's text that look like Kd citations but don't exist in the Canon.
+KNOWN_BAD_KD_REFS = {
+  "Cv.VII.9-10",  # Kd 17 only has sections 1-5 (likely meant Cv.VIII.9-10)
+}
+
 # Track which of these overrides we hit to make sure we got all the content we expected
 _toc_url_to_subdir_used: set[str] = set()
 _toc_urls_to_skip_used: set[str] = set()
 _url_title_overrides_used: set[str] = set()
+_known_bad_kd_refs_used: set[str] = set()
+_unresolved_kd_refs: list[str] = []
 
 ENGLISH_DIGITS = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"]
 
@@ -372,6 +379,8 @@ _PAREN_ITEM_RE = re.compile(
 
 def resolve_kd_path(kd: int, s1: int | None = None, s2: int | None = None) -> Path | None:
   """Resolve a Khandhaka PTS citation (kd 1-22, optional section/subsection) via scidmap.json."""
+  assert 1 <= kd <= 22, f"Invalid Khandhaka chapter number: {kd}"
+  assert s2 is None or s1 is not None, f"Subsection {s2} without section for kd{kd}"
   if s1 is None:
     return SCUID_SEGMENT_PATHS.get(f"pli-tv-kd{kd}")
   if s2 is not None:
@@ -384,6 +393,7 @@ def get_kd_link_from_href(href: str, link_text: str) -> Path | None:
   """Resolve a dhammatalks.org Mahavagga href (e.g. /vinaya/Mv/MvI.html#pts25_6) to a local Kd note."""
   m = _MV_HREF_RE.match(href)
   if not m:
+    assert "/vinaya/Mv/" not in href, f"Unexpected Mahavagga href format: {href!r} ({link_text!r})"
     return None
   kd = ROMAN_TO_INT[m.group(1)]
   frag = m.group(2)
@@ -392,10 +402,22 @@ def get_kd_link_from_href(href: str, link_text: str) -> Path | None:
     if fm := _PTS_FRAG_RE.match(frag):
       s1 = int(fm.group(1))
       s2 = int(fm.group(2)) if fm.group(2) else None
-    elif (tm := _MV_TEXT_REF_RE.search(link_text)) and tm.group(1):
+    else:
+      tm = _MV_TEXT_REF_RE.search(link_text)
+      assert tm and tm.group(1), (
+        f"Non-pts Mahavagga anchor {href!r} could not be parsed from link text {link_text!r}"
+      )
       s1 = int(tm.group(1))
       s2 = int(tm.group(2)) if tm.group(2) else None
-  return resolve_kd_path(kd, s1, s2)
+  kd_path = resolve_kd_path(kd, s1, s2)
+  assert kd_path is not None, (
+    f"Could not resolve Mahavagga href {href!r} ({link_text!r}) "
+    f"for kd{kd}:{s1}.{s2} in {SCID_MAP_FILE.name}"
+  )
+  assert str(kd_path).startswith(str(BMC_FOLDER.parent)), (
+    f"Resolved Kd path {kd_path} is not under {BMC_FOLDER.parent}"
+  )
+  return kd_path
 
 
 def _book_and_roman_to_kd(book: str, roman: str) -> int | None:
@@ -409,22 +431,27 @@ def _book_and_roman_to_kd(book: str, roman: str) -> int | None:
   return None
 
 
-def link_unlinked_kd_references(md: str, relative_to: Path) -> str:
+def link_unlinked_kd_references(md: str, note_path: Path) -> str:
   """Turn unlinked Khandhaka citations (Cv.*, Mv.*, Mahāvagga/Cullavagga ...) into internal Obsidian links."""
+  def _resolve_or_record(raw: str, kd: int | None, s1: int | None, s2: int | None) -> str:
+    if raw in KNOWN_BAD_KD_REFS:
+      _known_bad_kd_refs_used.add(raw)
+      return raw
+    path = resolve_kd_path(kd, s1, s2) if kd is not None else None
+    if path is None:
+      _unresolved_kd_refs.append(f"{note_path.name}: {raw!r} (kd={kd}, s1={s1}, s2={s2})")
+      return raw
+    return f"[{raw}{abs_path_to_obsidian_link_text(path, note_path)}"
+
   def replacer(m: re.Match) -> str:
     if m.group("existing"):
       return m.group(0)
 
     if m.group("abbr"):
       kd = _book_and_roman_to_kd(m.group("abbr_book"), m.group("abbr_rom"))
-      if kd is None:
-        return m.group(0)
       s1 = int(m.group("abbr_s1")) if m.group("abbr_s1") else None
       s2 = int(m.group("abbr_s2")) if m.group("abbr_s2") else None
-      path = resolve_kd_path(kd, s1, s2)
-      if path is None:
-        return m.group(0)
-      return f"[{m.group(0)}{abs_path_to_obsidian_link_text(path, relative_to)}"
+      return _resolve_or_record(m.group(0), kd, s1, s2)
 
     if m.group("full_paren"):
       book = m.group("fp_book")
@@ -437,34 +464,24 @@ def link_unlinked_kd_references(md: str, relative_to: Path) -> str:
       def item_replacer(im: re.Match) -> str:
         nonlocal last_rom
         rom = im.group("rom") or last_rom
-        if rom is None:
-          return im.group(0)
+        assert rom is not None, f"Missing chapter numeral in {m.group(0)!r} ({note_path.name})"
         last_rom = rom
         kd = _book_and_roman_to_kd(book, rom)
-        if kd is None:
-          return im.group(0)
         s1 = int(im.group("s1"))
         s2 = int(im.group("s2")) if im.group("s2") else None
-        path = resolve_kd_path(kd, s1, s2)
-        if path is None:
-          return im.group(0)
-        return f"[{im.group(0)}{abs_path_to_obsidian_link_text(path, relative_to)}"
+        return _resolve_or_record(im.group(0), kd, s1, s2)
 
       linked_inner = _PAREN_ITEM_RE.sub(item_replacer, inner)
+      assert linked_inner != inner, f"Failed to link any citation in {m.group(0)!r} ({note_path.name})"
       return m.group(0).replace(f"({inner})", f"({linked_inner})", 1)
 
     if m.group("full_bare"):
       kd = _book_and_roman_to_kd(m.group("fb_book"), m.group("fb_rom"))
-      if kd is None:
-        return m.group(0)
       s1 = int(m.group("fb_s1")) if m.group("fb_s1") else None
       s2 = int(m.group("fb_s2")) if m.group("fb_s2") else None
-      path = resolve_kd_path(kd, s1, s2)
-      if path is None:
-        return m.group(0)
-      return f"[{m.group(0)}{abs_path_to_obsidian_link_text(path, relative_to)}"
+      return _resolve_or_record(m.group(0), kd, s1, s2)
 
-    return m.group(0)
+    raise AssertionError(f"Unhandled _UNLINKED_KD_RE match: {m.group(0)!r}")
 
   return _UNLINKED_KD_RE.sub(replacer, md)
 
@@ -520,12 +537,16 @@ def html_range(soup: bs4.element.Tag, relative_to: Path, startid=None, endid=Non
         links = [element] + links
       for linkelem in links:
         if linkelem['href'].startswith(str(BMC_FOLDER.parent)):
-          linkelem['href'] = (
+          rel = (
             os.path.relpath(linkelem['href'], relative_to)
             .replace(' ', '%20')
             .replace('(', '%28')
             .replace(')', '%29')
           )
+          assert not rel.startswith('/') and not any(c in rel for c in ' ()'), (
+            f"Malformed relative href {rel!r} from {linkelem['href']!r}"
+          )
+          linkelem['href'] = rel
     return str(element)
 
   if not (startid or endid):
@@ -631,10 +652,18 @@ def get_rule_link(href: str) -> Path | None:
       scref += f"sk{rule_num}"
     case _:
       raise Exception(f"Unknown rule type {rule_type}")
-  return SCUID_SEGMENT_PATHS.get(scref)
+  rule_path = SCUID_SEGMENT_PATHS.get(scref)
+  assert rule_path is not None, f"Missing Patimokkha rule {scref!r} in {SCID_MAP_FILE.name}"
+  return rule_path
 
 def write_dhammatalks_html_to_md_file(html_content: str, plan: tuple[Path, str], next_path: Path | None = None) -> None:
   md = link_unlinked_kd_references(markdownify(html_content), plan[0])
+  assert "dhammatalks.org/vinaya/Mv" not in md, (
+    f"External Mahavagga link leaked into {plan[0].name}"
+  )
+  assert str(BMC_FOLDER.parent) not in md, (
+    f"Unrelativized local path leaked into {plan[0].name}"
+  )
   regarding_link = get_rule_link(plan[1])
   if regarding_link:
     regarding_link = f'About: [{regarding_link.stem}{abs_path_to_obsidian_link_text(regarding_link, plan[0])}'
@@ -709,17 +738,24 @@ if __name__ == "__main__":
     SCID_MAP_FILE.read_text(),
     BMC_FOLDER.parent,
   )
+  for kd in range(1, 23):
+    assert SCUID_SEGMENT_PATHS.get(f"pli-tv-kd{kd}") is not None, (
+      f"{SCID_MAP_FILE.name} is missing pli-tv-kd{kd}"
+    )
+    assert SCUID_SEGMENT_PATHS.get(f"pts-cs-kd{kd}:1") is not None, (
+      f"{SCID_MAP_FILE.name} is missing pts-cs-kd{kd}:1 (outdated scidmap.json?)"
+    )
   plan = forumlate_plan()
   build_internal_link_map(plan)
   for i in range(len(plan)):
     execute_plan(plan, i)
 
-  # Sanity-check: every entry in the three constant dicts/sets must have been
-  # visited during the run.  An unused entry means either the TOC changed and
-  # a URL disappeared, or the constant itself has a typo.
+  # Sanity-check: every entry in the constant dicts/sets must have been visited
+  # during the run, and every Khandhaka citation must have resolved.
   unused_subdir  = set(TOC_URL_TO_SUBDIR)  - _toc_url_to_subdir_used
   unused_skip    = TOC_URLS_TO_SKIP        - _toc_urls_to_skip_used
   unused_title   = set(URL_TITLE_OVERRIDES) - _url_title_overrides_used
+  unused_bad_kd  = KNOWN_BAD_KD_REFS       - _known_bad_kd_refs_used
   errors = []
   if unused_subdir:
     errors.append(f"TOC_URL_TO_SUBDIR entries never used (typo or URL changed?):\n"
@@ -730,5 +766,11 @@ if __name__ == "__main__":
   if unused_title:
     errors.append(f"URL_TITLE_OVERRIDES entries never used (typo or URL changed?):\n"
                   + "\n".join(f"  {k!r}" for k in sorted(unused_title)))
+  if unused_bad_kd:
+    errors.append(f"KNOWN_BAD_KD_REFS entries never seen (typo fixed upstream?):\n"
+                  + "\n".join(f"  {k!r}" for k in sorted(unused_bad_kd)))
+  if _unresolved_kd_refs:
+    errors.append(f"Unresolved Khandhaka references ({len(_unresolved_kd_refs)}):\n"
+                  + "\n".join(f"  {r}" for r in _unresolved_kd_refs))
   if errors:
     raise Exception("We failed to reach all the expected content:\n\n" + "\n\n".join(errors))
